@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Enzonic 登录状态导出脚本（本地运行）
-- 打开可见浏览器，手动完成 Google / 邮箱登录
-- 遍历所有标签页，检测登录表单消失或 Clerk 会话 Cookie
-- 登录成功后保存完整 storage_state 到 state.json
+Enzonic 登录状态导出脚本（修复版）
+- 仅当 __client_uat 的值为正数时，才判定为已登录
+- 增加实时日志，清晰展示当前页面和 Cookie 状态
 """
 
 import sys
@@ -14,92 +13,62 @@ from playwright.sync_api import sync_playwright
 
 BASE_URL = "https://panel.enzonic.com"
 LOGIN_URL = f"{BASE_URL}/auth/login"
+DASH_URL = f"{BASE_URL}/dashboard"  # 登录后通常会跳转到的路径之一
 STATE_FILE = "state.json"
 
 
-def find_enzonic_page(context):
-    """返回当前处于 Enzonic 域名下的活动页面"""
-    pages = context.pages
-    # 优先选非 google 且非空白的 Enzonic 页面
-    for pg in reversed(pages):
-        try:
-            url = pg.url or ""
-            if "panel.enzonic.com" in url:
-                return pg
-        except Exception:
-            continue
-    return pages[-1] if pages else None
+def get_client_uat(context):
+    """返回 __client_uat 的值（字符串），不存在则返回 None"""
+    for c in context.cookies():
+        if c.get("name") == "__client_uat":
+            return str(c.get("value", ""))
+    return None
 
 
 def is_logged_in(context):
-    """多信号判断是否登录成功"""
+    """
+    核心判定逻辑：
+    1. 仅当 __client_uat 存在且值 > 0 时，才认为已登录
+    2. 同时检查当前页面是否已离开登录路径（双重确认）
+    """
+    uat = get_client_uat(context)
+    if uat is None:
+        return False, None, "__client_uat Cookie 不存在"
+
+    try:
+        uat_val = int(uat)
+    except ValueError:
+        return False, None, f"__client_uat 值异常: {uat}"
+
+    if uat_val <= 0:
+        # __client_uat=0 是明确的未登录标志
+        return False, None, f"__client_uat={uat}（未登录）"
+
+    # uat > 0，说明 Cookie 层面已登录
+    # 进一步确认页面是否已离开登录页
     pages = context.pages
     if not pages:
-        return False, None, "无打开页面"
+        return False, None, "无打开的页面"
 
-    # 1. 检查是否存在有效的 Enzonic 非登录页
     for pg in pages:
-        try:
-            url = (pg.url or "").lower()
-            if "panel.enzonic.com" not in url:
-                continue
-            # 仍在认证/登录路径，跳过
-            if any(p in url for p in ["/auth", "/sign-in", "/login", "clerk"]):
-                continue
-
-            # 检查页面是否仍显示登录表单
-            try:
-                login_form_visible = pg.locator(
-                    "button:has-text('Continue with Google'), "
-                    "button:has-text('Sign in with a passkey'), "
-                    "input[placeholder*='email'], "
-                    "input[name='identifier']"
-                ).count() > 0
-            except Exception:
-                login_form_visible = False
-
-            if not login_form_visible:
-                return True, pg, f"已离开登录页且无登录表单: {pg.url}"
-        except Exception:
+        url = (pg.url or "").lower()
+        if "panel.enzonic.com" not in url:
             continue
-
-    # 2. 检查 Clerk 会话 Cookie
-    try:
-        cookies = context.cookies()
-        cookie_names = {c.get("name", "") for c in cookies}
-        has_clerk_session = (
-            "__session" in cookie_names
-            or "__client_uat" in cookie_names
-            or any("clerk" in n.lower() for n in cookie_names)
-        )
-        if has_clerk_session:
-            # 确认至少有一个 Enzonic 页面不在 google 域
-            enz_pages = [p for p in pages if "enzonic.com" in (p.url or "").lower()]
-            if enz_pages:
-                return True, enz_pages[-1], f"检测到 Clerk 会话 Cookie: {sorted(cookie_names)}"
-    except Exception:
-        pass
-
-    return False, None, "等待页面跳转或表单消失"
-
-
-def cleanup_oauth_pages(context, keep_page=None):
-    """关闭 Google / OAuth 临时页面，保留 Enzonic 页面"""
-    for pg in list(context.pages):
-        if keep_page is not None and pg == keep_page:
+        # 如果仍在登录路径，不判成功
+        if any(k in url for k in ["/auth", "/sign-in", "/login"]):
             continue
-        try:
-            url = (pg.url or "").lower()
-            if "google.com" in url or "accounts.google.com" in url or url == "about:blank":
-                pg.close()
-        except Exception:
-            pass
+        return True, pg, f"__client_uat={uat_val}（已登录），当前页: {pg.url}"
+
+    # Cookie 已登录但页面还在登录路径，返回一个中间状态
+    enz_pages = [p for p in pages if "panel.enzonic.com" in (p.url or "").lower()]
+    if enz_pages:
+        return True, enz_pages[-1], f"__client_uat={uat_val}（Cookie已登录），但页面仍在: {enz_pages[-1].url}"
+    return False, None, f"__client_uat={uat_val}，但无Enzonic页面"
 
 
 def main():
-    print("[*] 打开浏览器，请手动完成 Google 登录...")
+    print("[*] 打开浏览器，请手动完成 Google / 邮箱登录...")
     with sync_playwright() as p:
-        # 优先使用本机 Chrome，降低 Google 风控概率
         try:
             browser = p.chromium.launch(
                 channel="chrome",
@@ -122,10 +91,10 @@ def main():
         page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
 
         print("\n" + "=" * 62)
-        print("请在浏览器中完成以下操作：")
-        print("1. 点击 'Continue with Google'（或使用邮箱+密码）")
-        print("2. 完成 Google 账号登录（含 2FA / 设备确认）")
-        print("3. 等待跳转回 Enzonic 面板并加载完成")
+        print("请在浏览器中完成登录：")
+        print("1. 点击 'Continue with Google' 或输入邮箱+密码")
+        print("2. 完成 2FA / 设备确认（如有）")
+        print("3. 等待页面自动跳转回 Enzonic 面板")
         print("=" * 62 + "\n")
 
         deadline = time.time() + 180
@@ -137,37 +106,33 @@ def main():
             time.sleep(2)
             ok, pg, msg = is_logged_in(context)
             reason = msg
+            urls = [p.url for p in context.pages]
+            print(f"[i] 当前页: {urls[-1] if urls else '无'} | {msg}")
             if ok:
                 logged_in = True
                 target_page = pg
                 break
-            # 打印当前所有页面 URL，便于排查
-            urls = [p.url for p in context.pages]
-            print(f"[i] 当前页面: {urls[-1] if urls else '无'} | 状态: {msg}")
 
         if not logged_in:
-            print(f"[✗] 未检测到登录成功（最后状态: {reason}）")
-            print("    请确认浏览器中已经进入 Enzonic 面板后再关闭，并重新运行")
+            print(f"[✗] 未检测到登录成功（{reason}）")
             browser.close()
             sys.exit(1)
 
-        print(f"[✓] 检测到登录成功: {target_page.url}")
-        cleanup_oauth_pages(context, keep_page=target_page)
+        print(f"[✓] 登录成功: {target_page.url}")
 
-        # 等待前端将 localStorage / Cookie 完全写入
+        # 确保页面已完全加载
         try:
             target_page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
-        target_page.wait_for_timeout(6000)
+        target_page.wait_for_timeout(5000)
 
-        # 再确认一次并保存
+        # 保存状态
         context.storage_state(path=STATE_FILE)
-
         size = Path(STATE_FILE).stat().st_size if Path(STATE_FILE).exists() else 0
-        print(f"[✓] 登录状态已保存到 {STATE_FILE}（{size} 字节）")
+        print(f"[✓] 状态已保存到 {STATE_FILE}（{size} 字节）")
         if size < 500:
-            print("[!] 警告：state.json 体积偏小，可能登录态未完整写入，建议重新运行")
+            print("[!] 文件偏小，可能未抓全，建议重试")
 
         browser.close()
 
