@@ -2,12 +2,13 @@ name: 🚀 Enzonic 自动保活 (Keep Online)
 
 on:
   schedule:
-    # 每 3 天 UTC 01:00（北京时间 09:00）运行一次，覆盖 7 天保活窗口
+    # 每 3 天 UTC 01:00 (北京时间 09:00) 运行一次
     - cron: '0 1 */3 * *'
   workflow_dispatch: {}
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   keepalive:
@@ -35,6 +36,7 @@ jobs:
         env:
           ENZONIC_STATE_JSON: ${{ secrets.ENZONIC_STATE_JSON }}
           ENZONIC_SERVER_URL: ${{ secrets.ENZONIC_SERVER_URL }}
+          GH_PAT: ${{ secrets.GH_PAT }}
           PEAK_API_KEY: ${{ secrets.PEAK_API_KEY }}
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
