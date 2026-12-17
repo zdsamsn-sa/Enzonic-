@@ -1,0 +1,7 @@
+state.json
+screenshots/
+enzonic_profile/
+mws_profile/
+venv/
+__pycache__/
+*.pyc
